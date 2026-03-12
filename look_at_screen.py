@@ -17,15 +17,7 @@ VERTICAL_THRESHOLD = 0.12
 AWAY_CONFIRM_FRAMES = 4
 FORWARD_CONFIRM_FRAMES = 4
 
-LEFT_EYE_OUTER = 33
-RIGHT_EYE_OUTER = 263
-NOSE_TIP = 1
-CHIN = 152
-DOT_POINTS = [LEFT_EYE_OUTER, RIGHT_EYE_OUTER, NOSE_TIP, CHIN]
-
-LEFT_EYE = [33, 160, 158, 133, 153, 144]
-RIGHT_EYE = [362, 385, 387, 263, 373, 380]
-EYE_OPEN_THRESHOLD = 0.22
+LOOK_AWAY_BEEP_DELAY = 0.5
 FATIGUE_SECONDS = 1.5
 
 NORMAL_BEEP_FREQUENCY = 1500
@@ -38,12 +30,31 @@ FATIGUE_BEEP_INTERVAL = 0.18
 
 SAMPLE_RATE = 44100
 
+LEFT_EYE_OUTER = 33
+RIGHT_EYE_OUTER = 263
+NOSE_TIP = 1
+CHIN = 152
 
-def draw_face_points(frame, landmarks, w, h):
-    for idx in DOT_POINTS:
+HEAD_DOT_POINTS = [LEFT_EYE_OUTER, RIGHT_EYE_OUTER, NOSE_TIP, CHIN]
+
+LEFT_EYE = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+
+EYE_OPEN_THRESHOLD = 0.22
+
+
+def draw_head_points(frame, landmarks, w, h):
+    for idx in HEAD_DOT_POINTS:
         x = int(landmarks[idx].x * w)
         y = int(landmarks[idx].y * h)
         cv2.circle(frame, (x, y), 4, (0, 255, 0), -1)
+
+
+def draw_eye_points(frame, landmarks, eye_indices, w, h):
+    for idx in eye_indices:
+        x = int(landmarks[idx].x * w)
+        y = int(landmarks[idx].y * h)
+        cv2.circle(frame, (x, y), 2, (255, 255, 0), -1)
 
 
 def get_forward_vector(matrix4x4):
@@ -124,6 +135,8 @@ def main():
     post_calibration_frames_left = 0
 
     last_beep_time = 0.0
+
+    look_away_start = None
     eyes_closed_start = None
 
     while True:
@@ -150,25 +163,35 @@ def main():
         text_state = ""
         text_color = (255, 255, 255)
 
+        current_look_away_duration = 0.0
+        current_eyes_closed_duration = 0.0
+
         has_face = bool(result.face_landmarks)
         has_matrix = bool(result.facial_transformation_matrixes)
 
         if has_face and has_matrix:
             landmarks = result.face_landmarks[0]
-            draw_face_points(frame, landmarks, w, h)
+
+            draw_head_points(frame, landmarks, w, h)
+            draw_eye_points(frame, landmarks, LEFT_EYE, w, h)
+            draw_eye_points(frame, landmarks, RIGHT_EYE, w, h)
 
             left_ear = eye_aspect_ratio(landmarks, LEFT_EYE, w, h)
             right_ear = eye_aspect_ratio(landmarks, RIGHT_EYE, w, h)
             avg_ear = (left_ear + right_ear) / 2.0
             eyes_open = avg_ear > EYE_OPEN_THRESHOLD
 
+            now = time.time()
+
             if eyes_open:
                 eyes_closed_start = None
+                current_eyes_closed_duration = 0.0
             else:
                 if eyes_closed_start is None:
-                    eyes_closed_start = time.time()
+                    eyes_closed_start = now
+                current_eyes_closed_duration = now - eyes_closed_start
 
-                if time.time() - eyes_closed_start >= FATIGUE_SECONDS:
+                if current_eyes_closed_duration >= FATIGUE_SECONDS:
                     fatigue_alarm = True
 
             matrix4x4 = result.facial_transformation_matrixes[0]
@@ -180,16 +203,13 @@ def main():
 
                 samples = len(calibration_fx)
 
-                text_state = f"Calibrating... {samples}/{CALIBRATION_FRAMES}"
-                text_color = (0, 255, 255)
-
                 cv2.putText(
                     frame,
-                    text_state,
+                    f"Calibrating... {samples}/{CALIBRATION_FRAMES}",
                     (30, 50),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.9,
-                    text_color,
+                    (0, 255, 255),
                     2
                 )
 
@@ -210,7 +230,9 @@ def main():
                     away_frames = 0
                     forward_frames = 0
                     post_calibration_frames_left = POST_CALIBRATION_GRACE_FRAMES
-                    last_beep_time = time.time()
+                    last_beep_time = now
+                    look_away_start = None
+                    eyes_closed_start = None
 
             else:
                 dx = fx - baseline_fx
@@ -232,11 +254,21 @@ def main():
                     if forward_frames >= FORWARD_CONFIRM_FRAMES:
                         looking_away = False
 
+                if current_away:
+                    if look_away_start is None:
+                        look_away_start = now
+                    current_look_away_duration = now - look_away_start
+                else:
+                    look_away_start = None
+                    current_look_away_duration = 0.0
+
                 if post_calibration_frames_left > 0:
                     post_calibration_frames_left -= 1
                     should_beep_now = False
                 else:
-                    should_beep_now = current_away or fatigue_alarm
+                    should_beep_now = fatigue_alarm or (
+                        current_away and current_look_away_duration >= LOOK_AWAY_BEEP_DELAY
+                    )
 
                 if fatigue_alarm:
                     text_state = "Fatigue detected"
@@ -258,9 +290,30 @@ def main():
                     2
                 )
 
+                cv2.putText(
+                    frame,
+                    f"Looking away: {current_look_away_duration:.1f}s",
+                    (30, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (255, 255, 255),
+                    2
+                )
+
+                cv2.putText(
+                    frame,
+                    f"Eyes closed: {current_eyes_closed_duration:.1f}s",
+                    (30, 120),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (255, 255, 255),
+                    2
+                )
+
         else:
             away_frames = 0
             forward_frames = 0
+            look_away_start = None
             eyes_closed_start = None
 
             if baseline_fx is None:
@@ -314,6 +367,7 @@ def main():
             looking_away = False
             post_calibration_frames_left = 0
             last_beep_time = 0.0
+            look_away_start = None
             eyes_closed_start = None
             beep_channel.stop()
 
