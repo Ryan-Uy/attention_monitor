@@ -2,6 +2,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import pygame
+import time
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
@@ -57,6 +58,7 @@ def main():
     cap = cv2.VideoCapture(0)
 
     frame_count = 0
+    eyes_closed_start = None
 
     while True:
         ret, frame = cap.read()
@@ -90,7 +92,20 @@ def main():
             draw_eye_points(frame, landmarks, LEFT_EYE, w, h)
             draw_eye_points(frame, landmarks, RIGHT_EYE, w, h)
 
-            pygame.mixer.music.set_volume(0.0 if eyes_open else 1.0)
+            if eyes_open:
+                eyes_closed_start = None
+                pygame.mixer.music.set_volume(0.0)
+
+            else:
+                if eyes_closed_start is None:
+                    eyes_closed_start = time.time()
+
+                closed_duration = time.time() - eyes_closed_start
+
+                if closed_duration >= 1.0:
+                    pygame.mixer.music.set_volume(1.0)
+                else:
+                    pygame.mixer.music.set_volume(0.0)
 
             cv2.putText(
                 frame,
@@ -104,6 +119,7 @@ def main():
 
         else:
             pygame.mixer.music.set_volume(0.0)
+            eyes_closed_start = None
 
             cv2.putText(
                 frame,
