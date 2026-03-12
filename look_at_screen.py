@@ -17,15 +17,26 @@ VERTICAL_THRESHOLD = 0.12
 AWAY_CONFIRM_FRAMES = 4
 FORWARD_CONFIRM_FRAMES = 4
 
+# Dots to draw
+LEFT_EYE_OUTER = 33
+RIGHT_EYE_OUTER = 263
+NOSE_TIP = 1
+CHIN = 152
+DOT_POINTS = [LEFT_EYE_OUTER, RIGHT_EYE_OUTER, NOSE_TIP, CHIN]
+
+
+def draw_face_points(frame, landmarks, w, h):
+    for idx in DOT_POINTS:
+        x = int(landmarks[idx].x * w)
+        y = int(landmarks[idx].y * h)
+        cv2.circle(frame, (x, y), 4, (0, 255, 0), -1)
+
 
 def get_forward_vector(matrix4x4):
     matrix = np.array(matrix4x4, dtype=np.float32).reshape(4, 4)
     rotation = matrix[:3, :3]
 
-    # Face forward direction from the pose matrix.
-    # Calibrating removes the need to know the exact absolute direction.
     forward = rotation[:, 2]
-
     norm = np.linalg.norm(forward) + 1e-6
     forward = forward / norm
 
@@ -68,6 +79,7 @@ def main():
             break
 
         frame = cv2.flip(frame, 1)
+        h, w, _ = frame.shape
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(
@@ -86,6 +98,9 @@ def main():
         has_matrix = bool(result.facial_transformation_matrixes)
 
         if has_face and has_matrix:
+            landmarks = result.face_landmarks[0]
+            draw_face_points(frame, landmarks, w, h)
+
             matrix4x4 = result.facial_transformation_matrixes[0]
             fx, fy, fz = get_forward_vector(matrix4x4)
 
