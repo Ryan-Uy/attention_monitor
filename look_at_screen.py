@@ -23,9 +23,19 @@ NOSE_TIP = 1
 CHIN = 152
 DOT_POINTS = [LEFT_EYE_OUTER, RIGHT_EYE_OUTER, NOSE_TIP, CHIN]
 
-BEEP_FREQUENCY = 1500
-BEEP_DURATION = 0.08
-BEEP_INTERVAL = 0.25
+LEFT_EYE = [33, 160, 158, 133, 153, 144]
+RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+EYE_OPEN_THRESHOLD = 0.22
+FATIGUE_SECONDS = 1.5
+
+NORMAL_BEEP_FREQUENCY = 1500
+NORMAL_BEEP_DURATION = 0.08
+NORMAL_BEEP_INTERVAL = 0.55
+
+FATIGUE_BEEP_FREQUENCY = 2200
+FATIGUE_BEEP_DURATION = 0.12
+FATIGUE_BEEP_INTERVAL = 0.18
+
 SAMPLE_RATE = 44100
 
 
@@ -46,7 +56,24 @@ def get_forward_vector(matrix4x4):
     return float(forward[0]), float(forward[1]), float(forward[2])
 
 
-def make_beep_sound(frequency=BEEP_FREQUENCY, duration=BEEP_DURATION, sample_rate=SAMPLE_RATE):
+def eye_aspect_ratio(landmarks, eye_indices, w, h):
+    pts = []
+
+    for idx in eye_indices:
+        x = landmarks[idx].x * w
+        y = landmarks[idx].y * h
+        pts.append(np.array([x, y], dtype=np.float32))
+
+    p1, p2, p3, p4, p5, p6 = pts
+
+    vertical_1 = np.linalg.norm(p2 - p6)
+    vertical_2 = np.linalg.norm(p3 - p5)
+    horizontal = np.linalg.norm(p1 - p4) + 1e-6
+
+    return (vertical_1 + vertical_2) / (2.0 * horizontal)
+
+
+def make_beep_sound(frequency, duration, sample_rate=SAMPLE_RATE):
     t = np.linspace(0, duration, int(sample_rate * duration), endpoint=False)
 
     wave = 0.35 * np.sin(2 * np.pi * frequency * t)
@@ -68,7 +95,8 @@ def main():
     pygame.init()
     pygame.mixer.init()
 
-    beep_sound = make_beep_sound()
+    normal_beep = make_beep_sound(NORMAL_BEEP_FREQUENCY, NORMAL_BEEP_DURATION)
+    fatigue_beep = make_beep_sound(FATIGUE_BEEP_FREQUENCY, FATIGUE_BEEP_DURATION)
     beep_channel = pygame.mixer.Channel(0)
 
     base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
@@ -96,6 +124,7 @@ def main():
     post_calibration_frames_left = 0
 
     last_beep_time = 0.0
+    eyes_closed_start = None
 
     while True:
         ret, frame = cap.read()
@@ -117,6 +146,7 @@ def main():
         result = detector.detect_for_video(mp_image, timestamp)
 
         should_beep_now = False
+        fatigue_alarm = False
         text_state = ""
         text_color = (255, 255, 255)
 
@@ -126,6 +156,20 @@ def main():
         if has_face and has_matrix:
             landmarks = result.face_landmarks[0]
             draw_face_points(frame, landmarks, w, h)
+
+            left_ear = eye_aspect_ratio(landmarks, LEFT_EYE, w, h)
+            right_ear = eye_aspect_ratio(landmarks, RIGHT_EYE, w, h)
+            avg_ear = (left_ear + right_ear) / 2.0
+            eyes_open = avg_ear > EYE_OPEN_THRESHOLD
+
+            if eyes_open:
+                eyes_closed_start = None
+            else:
+                if eyes_closed_start is None:
+                    eyes_closed_start = time.time()
+
+                if time.time() - eyes_closed_start >= FATIGUE_SECONDS:
+                    fatigue_alarm = True
 
             matrix4x4 = result.facial_transformation_matrixes[0]
             fx, fy, fz = get_forward_vector(matrix4x4)
@@ -192,9 +236,12 @@ def main():
                     post_calibration_frames_left -= 1
                     should_beep_now = False
                 else:
-                    should_beep_now = current_away
+                    should_beep_now = current_away or fatigue_alarm
 
-                if looking_away:
+                if fatigue_alarm:
+                    text_state = "Fatigue detected"
+                    text_color = (0, 0, 255)
+                elif looking_away:
                     text_state = "Looking away"
                     text_color = (0, 0, 255)
                 else:
@@ -214,6 +261,7 @@ def main():
         else:
             away_frames = 0
             forward_frames = 0
+            eyes_closed_start = None
 
             if baseline_fx is None:
                 text_state = "Face needed for calibration"
@@ -238,9 +286,14 @@ def main():
         now = time.time()
 
         if should_beep_now:
-            if now - last_beep_time >= BEEP_INTERVAL:
-                beep_channel.play(beep_sound)
-                last_beep_time = now
+            if fatigue_alarm:
+                if now - last_beep_time >= FATIGUE_BEEP_INTERVAL:
+                    beep_channel.play(fatigue_beep)
+                    last_beep_time = now
+            else:
+                if now - last_beep_time >= NORMAL_BEEP_INTERVAL:
+                    beep_channel.play(normal_beep)
+                    last_beep_time = now
         else:
             last_beep_time = now
 
@@ -261,6 +314,7 @@ def main():
             looking_away = False
             post_calibration_frames_left = 0
             last_beep_time = 0.0
+            eyes_closed_start = None
             beep_channel.stop()
 
     beep_channel.stop()
