@@ -8,68 +8,29 @@ from mediapipe.tasks.python import vision
 MODEL_PATH = "face_landmarker.task"
 SOUND_PATH = "sound.wav"
 
-LEFT_EYE_OUTER = 33
-RIGHT_EYE_OUTER = 263
-NOSE_TIP = 1
-CHIN = 152
-
 CALIBRATION_FRAMES = 60
+POST_CALIBRATION_GRACE_FRAMES = 15
 
-HORIZONTAL_THRESHOLD = 0.10
+HORIZONTAL_THRESHOLD = 0.12
 VERTICAL_THRESHOLD = 0.12
 
 AWAY_CONFIRM_FRAMES = 4
 FORWARD_CONFIRM_FRAMES = 4
 
-POST_CALIBRATION_GRACE_FRAMES = 15
 
+def get_forward_vector(matrix4x4):
+    matrix = np.array(matrix4x4, dtype=np.float32).reshape(4, 4)
+    rotation = matrix[:3, :3]
 
-def draw_face_points(frame, landmarks, w, h):
-    points = [LEFT_EYE_OUTER, RIGHT_EYE_OUTER, NOSE_TIP, CHIN]
-    for idx in points:
-        x = int(landmarks[idx].x * w)
-        y = int(landmarks[idx].y * h)
-        cv2.circle(frame, (x, y), 4, (0, 255, 0), -1)
+    # Face forward direction from the pose matrix.
+    # Calibrating removes the need to know the exact absolute direction.
+    forward = rotation[:, 2]
 
+    norm = np.linalg.norm(forward) + 1e-6
+    forward = forward / norm
 
-def get_face_offsets(landmarks):
-    left_eye = landmarks[LEFT_EYE_OUTER]
-    right_eye = landmarks[RIGHT_EYE_OUTER]
-    nose = landmarks[NOSE_TIP]
-    chin = landmarks[CHIN]
+    return float(forward[0]), float(forward[1]), float(forward[2])
 
-    left_eye_pt = np.array([left_eye.x, left_eye.y], dtype=np.float32)
-    right_eye_pt = np.array([right_eye.x, right_eye.y], dtype=np.float32)
-    nose_pt = np.array([nose.x, nose.y], dtype=np.float32)
-    chin_pt = np.array([chin.x, chin.y], dtype=np.float32)
-
-    eye_center = (left_eye_pt + right_eye_pt) / 2.0
-
-    # Compute roll angle from the eye line
-    eye_vector = right_eye_pt - left_eye_pt
-    angle = np.arctan2(eye_vector[1], eye_vector[0])
-
-    # Rotate everything by -angle so the eyes become horizontal
-    cos_a = np.cos(-angle)
-    sin_a = np.sin(-angle)
-
-    rot_matrix = np.array([
-        [cos_a, -sin_a],
-        [sin_a,  cos_a]
-    ], dtype=np.float32)
-
-    left_eye_rot = rot_matrix @ (left_eye_pt - eye_center)
-    right_eye_rot = rot_matrix @ (right_eye_pt - eye_center)
-    nose_rot = rot_matrix @ (nose_pt - eye_center)
-    chin_rot = rot_matrix @ (chin_pt - eye_center)
-
-    face_width = np.linalg.norm(right_eye_rot - left_eye_rot) + 1e-6
-    face_height = abs(chin_rot[1]) + 1e-6
-
-    offset_x = nose_rot[0] / face_width
-    offset_y = nose_rot[1] / face_height
-
-    return float(offset_x), float(offset_y)
 
 def main():
     pygame.mixer.init()
@@ -82,7 +43,8 @@ def main():
     options = vision.FaceLandmarkerOptions(
         base_options=base_options,
         running_mode=vision.RunningMode.VIDEO,
-        num_faces=1
+        num_faces=1,
+        output_facial_transformation_matrixes=True
     )
 
     detector = vision.FaceLandmarker.create_from_options(options)
@@ -90,10 +52,10 @@ def main():
 
     frame_count = 0
 
-    calibration_samples_x = []
-    calibration_samples_y = []
-    baseline_x = None
-    baseline_y = None
+    calibration_fx = []
+    calibration_fy = []
+    baseline_fx = None
+    baseline_fy = None
 
     looking_away = False
     away_frames = 0
@@ -106,7 +68,6 @@ def main():
             break
 
         frame = cv2.flip(frame, 1)
-        h, w, _ = frame.shape
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(
@@ -121,18 +82,18 @@ def main():
 
         should_play_sound = False
 
-        if result.face_landmarks:
-            landmarks = result.face_landmarks[0]
-            draw_face_points(frame, landmarks, w, h)
+        has_face = bool(result.face_landmarks)
+        has_matrix = bool(result.facial_transformation_matrixes)
 
-            offset_x, offset_y = get_face_offsets(landmarks)
+        if has_face and has_matrix:
+            matrix4x4 = result.facial_transformation_matrixes[0]
+            fx, fy, fz = get_forward_vector(matrix4x4)
 
-            # Calibration
-            if baseline_x is None or baseline_y is None:
-                calibration_samples_x.append(offset_x)
-                calibration_samples_y.append(offset_y)
+            if baseline_fx is None or baseline_fy is None:
+                calibration_fx.append(fx)
+                calibration_fy.append(fy)
 
-                samples_collected = len(calibration_samples_x)
+                samples_collected = len(calibration_fx)
 
                 cv2.putText(
                     frame,
@@ -155,8 +116,8 @@ def main():
                 )
 
                 if samples_collected >= CALIBRATION_FRAMES:
-                    baseline_x = float(np.mean(calibration_samples_x))
-                    baseline_y = float(np.mean(calibration_samples_y))
+                    baseline_fx = float(np.mean(calibration_fx))
+                    baseline_fy = float(np.mean(calibration_fy))
 
                     looking_away = False
                     away_frames = 0
@@ -166,8 +127,8 @@ def main():
                 should_play_sound = False
 
             else:
-                dx = offset_x - baseline_x
-                dy = offset_y - baseline_y
+                dx = fx - baseline_fx
+                dy = fy - baseline_fy
 
                 currently_away = (
                     abs(dx) > HORIZONTAL_THRESHOLD or
@@ -205,7 +166,7 @@ def main():
             away_frames = 0
             forward_frames = 0
 
-            if baseline_x is None or baseline_y is None:
+            if baseline_fx is None or baseline_fy is None:
                 should_play_sound = False
 
                 cv2.putText(
@@ -250,11 +211,11 @@ def main():
         if key == 27:
             break
 
-        if key == ord('r'):
-            calibration_samples_x = []
-            calibration_samples_y = []
-            baseline_x = None
-            baseline_y = None
+        if key == ord("r"):
+            calibration_fx = []
+            calibration_fy = []
+            baseline_fx = None
+            baseline_fy = None
             away_frames = 0
             forward_frames = 0
             looking_away = False
