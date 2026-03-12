@@ -35,7 +35,7 @@ deactivate () {
 # unset irrelevant variables
 deactivate nondestructive
 
-VIRTUAL_ENV="C:\Users\ryuy1\vs_code\do_your_work\venv"
+VIRTUAL_ENV="C:\Users\ryuy1\vs_code\attention_monitor\venv"
 export VIRTUAL_ENV
 
 _OLD_VIRTUAL_PATH="$PATH"
