@@ -13,16 +13,15 @@ RIGHT_EYE_OUTER = 263
 NOSE_TIP = 1
 CHIN = 152
 
-# First ~2 seconds are used to learn your neutral "looking at screen" position
 CALIBRATION_FRAMES = 60
 
-# How far from your calibrated neutral position counts as "looking away"
 HORIZONTAL_THRESHOLD = 0.10
 VERTICAL_THRESHOLD = 0.12
 
-# Require a few frames before switching states to reduce flicker
 AWAY_CONFIRM_FRAMES = 4
 FORWARD_CONFIRM_FRAMES = 4
+
+POST_CALIBRATION_GRACE_FRAMES = 15
 
 
 def draw_face_points(frame, landmarks, w, h):
@@ -39,20 +38,38 @@ def get_face_offsets(landmarks):
     nose = landmarks[NOSE_TIP]
     chin = landmarks[CHIN]
 
-    eye_center_x = (left_eye.x + right_eye.x) / 2.0
-    eye_center_y = (left_eye.y + right_eye.y) / 2.0
+    left_eye_pt = np.array([left_eye.x, left_eye.y], dtype=np.float32)
+    right_eye_pt = np.array([right_eye.x, right_eye.y], dtype=np.float32)
+    nose_pt = np.array([nose.x, nose.y], dtype=np.float32)
+    chin_pt = np.array([chin.x, chin.y], dtype=np.float32)
 
-    face_width = abs(right_eye.x - left_eye.x) + 1e-6
-    face_height = abs(chin.y - eye_center_y) + 1e-6
+    eye_center = (left_eye_pt + right_eye_pt) / 2.0
 
-    # Left/right head turn
-    offset_x = (nose.x - eye_center_x) / face_width
+    # Compute roll angle from the eye line
+    eye_vector = right_eye_pt - left_eye_pt
+    angle = np.arctan2(eye_vector[1], eye_vector[0])
 
-    # Up/down head tilt proxy
-    offset_y = (nose.y - eye_center_y) / face_height
+    # Rotate everything by -angle so the eyes become horizontal
+    cos_a = np.cos(-angle)
+    sin_a = np.sin(-angle)
 
-    return offset_x, offset_y
+    rot_matrix = np.array([
+        [cos_a, -sin_a],
+        [sin_a,  cos_a]
+    ], dtype=np.float32)
 
+    left_eye_rot = rot_matrix @ (left_eye_pt - eye_center)
+    right_eye_rot = rot_matrix @ (right_eye_pt - eye_center)
+    nose_rot = rot_matrix @ (nose_pt - eye_center)
+    chin_rot = rot_matrix @ (chin_pt - eye_center)
+
+    face_width = np.linalg.norm(right_eye_rot - left_eye_rot) + 1e-6
+    face_height = abs(chin_rot[1]) + 1e-6
+
+    offset_x = nose_rot[0] / face_width
+    offset_y = nose_rot[1] / face_height
+
+    return float(offset_x), float(offset_y)
 
 def main():
     pygame.mixer.init()
@@ -78,9 +95,10 @@ def main():
     baseline_x = None
     baseline_y = None
 
-    looking_away = True
+    looking_away = False
     away_frames = 0
     forward_frames = 0
+    post_calibration_frames_left = 0
 
     while True:
         ret, frame = cap.read()
@@ -101,7 +119,7 @@ def main():
 
         result = detector.detect_for_video(mp_image, timestamp)
 
-        should_play_sound = True
+        should_play_sound = False
 
         if result.face_landmarks:
             landmarks = result.face_landmarks[0]
@@ -109,16 +127,12 @@ def main():
 
             offset_x, offset_y = get_face_offsets(landmarks)
 
-            # Calibration phase
+            # Calibration
             if baseline_x is None or baseline_y is None:
                 calibration_samples_x.append(offset_x)
                 calibration_samples_y.append(offset_y)
 
                 samples_collected = len(calibration_samples_x)
-
-                if samples_collected >= CALIBRATION_FRAMES:
-                    baseline_x = float(np.mean(calibration_samples_x))
-                    baseline_y = float(np.mean(calibration_samples_y))
 
                 cv2.putText(
                     frame,
@@ -139,6 +153,15 @@ def main():
                     (255, 255, 255),
                     2
                 )
+
+                if samples_collected >= CALIBRATION_FRAMES:
+                    baseline_x = float(np.mean(calibration_samples_x))
+                    baseline_y = float(np.mean(calibration_samples_y))
+
+                    looking_away = False
+                    away_frames = 0
+                    forward_frames = 0
+                    post_calibration_frames_left = POST_CALIBRATION_GRACE_FRAMES
 
                 should_play_sound = False
 
@@ -162,50 +185,61 @@ def main():
                     if forward_frames >= FORWARD_CONFIRM_FRAMES:
                         looking_away = False
 
-                should_play_sound = looking_away
-
-                if looking_away:
-                    status = "Looking away"
-                    color = (0, 0, 255)
+                if post_calibration_frames_left > 0:
+                    post_calibration_frames_left -= 1
+                    should_play_sound = False
                 else:
-                    status = "Looking at screen"
-                    color = (0, 255, 0)
+                    should_play_sound = looking_away
 
                 cv2.putText(
                     frame,
-                    status,
+                    "Looking away" if looking_away else "Looking at screen",
                     (30, 50),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     1,
-                    color,
-                    2
-                )
-
-                cv2.putText(
-                    frame,
-                    f"dx: {dx:.3f}   dy: {dy:.3f}",
-                    (30, 90),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (255, 255, 0),
+                    (0, 0, 255) if looking_away else (0, 255, 0),
                     2
                 )
 
         else:
             away_frames = 0
             forward_frames = 0
-            looking_away = True
-            should_play_sound = True
 
-            cv2.putText(
-                frame,
-                "No face detected",
-                (30, 50),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1,
-                (0, 0, 255),
-                2
-            )
+            if baseline_x is None or baseline_y is None:
+                should_play_sound = False
+
+                cv2.putText(
+                    frame,
+                    "No face detected",
+                    (30, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1,
+                    (0, 0, 255),
+                    2
+                )
+
+                cv2.putText(
+                    frame,
+                    "Face needed for calibration",
+                    (30, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (255, 255, 255),
+                    2
+                )
+            else:
+                looking_away = True
+                should_play_sound = True
+
+                cv2.putText(
+                    frame,
+                    "No face detected",
+                    (30, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1,
+                    (0, 0, 255),
+                    2
+                )
 
         pygame.mixer.music.set_volume(1.0 if should_play_sound else 0.0)
 
@@ -216,7 +250,6 @@ def main():
         if key == 27:
             break
 
-        # Press r to recalibrate while running
         if key == ord('r'):
             calibration_samples_x = []
             calibration_samples_y = []
@@ -224,7 +257,9 @@ def main():
             baseline_y = None
             away_frames = 0
             forward_frames = 0
-            looking_away = True
+            looking_away = False
+            post_calibration_frames_left = 0
+            pygame.mixer.music.set_volume(0.0)
 
     cap.release()
     cv2.destroyAllWindows()
